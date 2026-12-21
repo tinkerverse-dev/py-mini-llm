@@ -398,5 +398,73 @@ class TestMiniLLMTrainingCheckpointsAndSampling(unittest.TestCase):
         self.assertIn("Loss:", proc.stdout)
 
 
+    def test_hardened_bounds_clip_zero_nonfinite_overflow_and_checkpoint_types(self) -> None:
+        tok = CharTokenizer.from_corpus("abcd ")
+        model = MiniLLM(vocab_size=tok.vocab_size, d_model=8, num_heads=2, num_layers=1, max_seq_len=8, d_ff=16, seed=3)
+
+        # clip_grad_norm(0.0) zeroes gradients; NaN/Inf rejected
+        opt = AdamW(model.parameters(), lr=1e-2)
+        for _, g in model.parameters():
+            g[...] = 3.0
+        opt.clip_grad_norm(0.0)
+        self.assertEqual(sum(float(np.sum(g * g)) for _, g in model.parameters()), 0.0)
+        with self.assertRaises(ValueError):
+            opt.clip_grad_norm(float("nan"))
+        with self.assertRaises(ValueError):
+            AdamW(model.parameters(), lr=float("nan"))
+        with self.assertRaises(ValueError):
+            AdamW(model.parameters(), lr=float("inf"))
+
+        # Non-finite sampling parameters rejected
+        for bad_kwargs in (
+            {"temperature": float("nan")},
+            {"temperature": float("inf")},
+            {"repetition_penalty": float("nan")},
+            {"repetition_penalty": float("inf")},
+            {"top_p": float("nan")},
+        ):
+            with self.assertRaises(ValueError):
+                generate(model, tok, "a", max_new_tokens=2, **bad_kwargs)
+
+        # Extreme logits + repetition_penalty + temperature + top_k + top_p stays overflow-free
+        class ExtremeLogitsModel(MiniLLM):
+            def forward(self, token_ids):
+                return np.array([[1e300, -1e300, 1e299, 0.0, -1e299]], dtype=np.float64)
+
+        em = ExtremeLogitsModel(vocab_size=tok.vocab_size, d_model=8, num_heads=2, num_layers=1, max_seq_len=8, d_ff=16)
+        out = generate(
+            em,
+            tok,
+            "a",
+            max_new_tokens=3,
+            temperature=1e-3,
+            top_k=2,
+            top_p=0.5,
+            repetition_penalty=1e20,
+            seed=0,
+        )
+        self.assertEqual(len(out), 4)
+
+        # Perplexity saturates to inf instead of raising OverflowError
+        huge = np.array([[1000.0, -1000.0, 0.0, 0.0, 0.0]], dtype=np.float64)
+        self.assertEqual(model.compute_perplexity(huge, [1]), float("inf"))
+
+        # Float / bool token IDs and bool model dims rejected
+        with self.assertRaises(ValueError):
+            model.forward([0.9, 1.9])
+        with self.assertRaises(ValueError):
+            MiniLLM(vocab_size=True, d_model=8, num_heads=2, num_layers=1, max_seq_len=8, d_ff=16)
+
+        # Checkpoint rejects bool / None / float config fields with ValueError
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad_val in (True, None, 2.5, "2"):
+                st = model.state_dict()
+                st["config"]["num_layers"] = bad_val
+                p = Path(tmp) / "bad_cfg.json"
+                p.write_text(json.dumps(st), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    MiniLLM.load_checkpoint(str(p))
+
+
 if __name__ == "__main__":
     unittest.main()

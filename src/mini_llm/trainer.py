@@ -23,6 +23,8 @@ class AdamW:
         eps: float = 1e-8,
         weight_decay: float = 0.01,
     ) -> None:
+        if not all(math.isfinite(v) for v in (lr, beta1, beta2, eps, weight_decay)):
+            raise ValueError("AdamW hyperparameters must be finite numbers")
         if lr <= 0.0 or eps <= 0.0 or weight_decay < 0.0:
             raise ValueError("AdamW requires lr > 0, eps > 0, and weight_decay >= 0")
         if not (0.0 <= beta1 < 1.0 and 0.0 <= beta2 < 1.0):
@@ -38,12 +40,12 @@ class AdamW:
         self.v = [np.zeros_like(p) for p, _ in params]
 
     def clip_grad_norm(self, max_norm: float = 1.0) -> float:
-        if max_norm < 0.0:
-            raise ValueError("max_norm must be non-negative")
+        if not math.isfinite(max_norm) or max_norm < 0.0:
+            raise ValueError("max_norm must be a finite non-negative number")
         total_sq = sum(float(np.sum(g * g)) for _, g in self.params)
         norm = math.sqrt(total_sq)
-        if norm > max_norm > 0.0:
-            scale = max_norm / (norm + 1e-12)
+        if norm > max_norm:
+            scale = 0.0 if max_norm == 0.0 else (max_norm / (norm + 1e-12))
             for _, g in self.params:
                 g *= scale
         return norm
@@ -73,8 +75,8 @@ def train_on_text(
     """Train model on text chunks using analytical backprop + AdamW; return epoch mean losses."""
     if epochs < 1:
         raise ValueError("epochs must be >= 1")
-    if lr <= 0.0:
-        raise ValueError("lr must be > 0")
+    if not math.isfinite(lr) or lr <= 0.0:
+        raise ValueError("lr must be a finite positive number")
     if seq_len is not None and seq_len < 1:
         raise ValueError("seq_len must be >= 1")
     token_ids = tokenizer.encode(text)

@@ -28,7 +28,8 @@ class MiniLLM:
         d_ff: int = 64,
         seed: int = 42,
     ) -> None:
-        if vocab_size <= 0 or d_model <= 0 or num_heads <= 0 or num_layers <= 0 or max_seq_len <= 0 or d_ff <= 0:
+        dims = (vocab_size, d_model, num_heads, num_layers, max_seq_len, d_ff)
+        if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in dims):
             raise ValueError("All MiniLLM architectural dimensions must be positive integers")
         self.vocab_size = vocab_size
         self.d_model = d_model
@@ -66,10 +67,17 @@ class MiniLLM:
     def count_parameters(self) -> int:
         return sum(p.size for p, _ in self.parameters())
 
+    @staticmethod
+    def _coerce_token_ids(values: Union[Sequence[int], np.ndarray], label: str) -> np.ndarray:
+        arr = np.asarray(values)
+        if arr.ndim != 1 or len(arr) == 0:
+            raise ValueError(f"{label} must be a non-empty 1D integer sequence")
+        if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
+            raise ValueError(f"{label} must contain integer token IDs")
+        return arr.astype(np.int64, copy=False)
+
     def forward(self, token_ids: Union[Sequence[int], np.ndarray]) -> np.ndarray:
-        raw_ids = np.asarray(token_ids, dtype=np.int64)
-        if raw_ids.ndim != 1 or len(raw_ids) == 0:
-            raise ValueError("token_ids must be a non-empty 1D sequence")
+        raw_ids = self._coerce_token_ids(token_ids, "token_ids")
         ids = raw_ids[-self.max_seq_len :]
         if np.any((ids < 0) | (ids >= self.vocab_size)):
             raise ValueError("Input token ID out of vocabulary range")
@@ -88,8 +96,10 @@ class MiniLLM:
             raise ValueError(
                 f"Expected logits shape (seq_len, {self.vocab_size}) with seq_len > 0, got {logits.shape}"
             )
-        targets = np.asarray(target_ids, dtype=np.int64)
-        if targets.ndim != 1 or len(targets) < len(logits):
+        if not np.all(np.isfinite(logits)):
+            raise ValueError("Logits must contain only finite values")
+        targets = self._coerce_token_ids(target_ids, "target_ids")
+        if len(targets) < len(logits):
             raise ValueError("Targets must be a 1D sequence at least as long as logits")
         targets = targets[-len(logits) :]
         if np.any((targets < 0) | (targets >= self.vocab_size)):
@@ -130,7 +140,8 @@ class MiniLLM:
         return float(np.mean(-(shifted[np.arange(len(targets)), targets] - lse)))
 
     def compute_perplexity(self, logits: np.ndarray, target_ids: Union[Sequence[int], np.ndarray]) -> float:
-        return math.exp(self.compute_loss(logits, target_ids))
+        loss = self.compute_loss(logits, target_ids)
+        return float("inf") if loss > 709.0 else math.exp(loss)
 
     def state_dict(self) -> Dict[str, Any]:
         return {
@@ -192,6 +203,12 @@ class MiniLLM:
         missing = [k for k in CONFIG_KEYS if k not in cfg]
         if missing:
             raise ValueError(f"Checkpoint config missing required keys: {missing}")
-        model = cls(**{k: int(cfg[k]) for k in CONFIG_KEYS})
+        parsed_cfg: Dict[str, int] = {}
+        for k in CONFIG_KEYS:
+            val = cfg[k]
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(f"Checkpoint config key {k!r} must be an integer, got {val!r}")
+            parsed_cfg[k] = val
+        model = cls(**parsed_cfg)
         model.load_state_dict(state)
         return model
