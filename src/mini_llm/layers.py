@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -30,13 +30,22 @@ def gelu_backward(dout: np.ndarray, x: np.ndarray) -> np.ndarray:
 class Linear:
     """Affine layer y = x @ W + b (optional bias)."""
 
-    def __init__(self, in_dim: int, out_dim: int, rng: np.random.Generator, scale: float | None = None, bias: bool = True) -> None:
+    def __init__(
+        self,
+        in_dim: int,
+        out_dim: int,
+        rng: np.random.Generator,
+        scale: Optional[float] = None,
+        bias: bool = True,
+    ) -> None:
+        if in_dim <= 0 or out_dim <= 0:
+            raise ValueError(f"Linear dimensions must be positive, got ({in_dim}, {out_dim})")
         std = scale if scale is not None else (1.0 / math.sqrt(in_dim))
         self.w = (rng.standard_normal((in_dim, out_dim)) * std).astype(np.float64)
         self.dw = np.zeros_like(self.w)
         self.b = np.zeros(out_dim, dtype=np.float64) if bias else None
         self.db = np.zeros_like(self.b) if bias else None
-        self._x: np.ndarray | None = None
+        self._x: Optional[np.ndarray] = None
 
     def parameters(self) -> List[Tuple[np.ndarray, np.ndarray]]:
         params = [(self.w, self.dw)]
@@ -52,7 +61,8 @@ class Linear:
         return out
 
     def backward(self, dout: np.ndarray) -> np.ndarray:
-        assert self._x is not None
+        if self._x is None:
+            raise RuntimeError("Linear.backward() called before forward()")
         self.dw += self._x.T @ dout
         if self.db is not None:
             self.db += np.sum(dout, axis=0)
@@ -63,13 +73,15 @@ class LayerNorm:
     """Last-axis Layer Normalization with learnable gamma and beta."""
 
     def __init__(self, dim: int, eps: float = 1e-5) -> None:
+        if dim <= 0 or eps <= 0.0:
+            raise ValueError(f"LayerNorm requires dim > 0 and eps > 0, got dim={dim}, eps={eps}")
         self.eps = eps
         self.gamma = np.ones(dim, dtype=np.float64)
         self.beta = np.zeros(dim, dtype=np.float64)
         self.dgamma = np.zeros_like(self.gamma)
         self.dbeta = np.zeros_like(self.beta)
-        self._x_hat: np.ndarray | None = None
-        self._inv_std: np.ndarray | None = None
+        self._x_hat: Optional[np.ndarray] = None
+        self._inv_std: Optional[np.ndarray] = None
 
     def parameters(self) -> List[Tuple[np.ndarray, np.ndarray]]:
         return [(self.gamma, self.dgamma), (self.beta, self.dbeta)]
@@ -84,7 +96,8 @@ class LayerNorm:
         return x_hat * self.gamma + self.beta
 
     def backward(self, dout: np.ndarray) -> np.ndarray:
-        assert self._x_hat is not None and self._inv_std is not None
+        if self._x_hat is None or self._inv_std is None:
+            raise RuntimeError("LayerNorm.backward() called before forward()")
         d = dout.shape[-1]
         self.dgamma += np.sum(dout * self._x_hat, axis=0)
         self.dbeta += np.sum(dout, axis=0)
@@ -98,6 +111,8 @@ class CausalSelfAttention:
     """Multi-head causal scaled dot-product self-attention."""
 
     def __init__(self, d_model: int, num_heads: int, rng: np.random.Generator) -> None:
+        if d_model <= 0 or num_heads <= 0:
+            raise ValueError(f"d_model and num_heads must be positive, got ({d_model}, {num_heads})")
         if d_model % num_heads != 0:
             raise ValueError(f"d_model ({d_model}) must be divisible by num_heads ({num_heads})")
         self.d_model = d_model
@@ -126,15 +141,17 @@ class CausalSelfAttention:
         scale = 1.0 / math.sqrt(self.head_dim)
         scores = (q @ k.transpose(0, 2, 1)) * scale
         mask = np.tril(np.ones((seq_len, seq_len), dtype=bool))
-        masked = np.where(mask[None, :, :], scores, -1e9)
+        masked = np.where(mask[None, :, :], scores, -np.inf)
         attn = softmax(masked, axis=-1)
-        attn = attn * mask[None, :, :]
+        attn = np.where(mask[None, :, :], attn, 0.0)
         context = (attn @ v).transpose(1, 0, 2).reshape(seq_len, self.d_model)
 
         self._cache = {"q": q, "k": k, "v": v, "attn": attn, "mask": mask}
         return self.o_proj.forward(context)
 
     def backward(self, dout: np.ndarray) -> np.ndarray:
+        if not self._cache:
+            raise RuntimeError("CausalSelfAttention.backward() called before forward()")
         q = self._cache["q"]
         k = self._cache["k"]
         v = self._cache["v"]
@@ -169,7 +186,7 @@ class FeedForward:
     def __init__(self, d_model: int, d_ff: int, rng: np.random.Generator) -> None:
         self.fc1 = Linear(d_model, d_ff, rng)
         self.fc2 = Linear(d_ff, d_model, rng)
-        self._h1: np.ndarray | None = None
+        self._h1: Optional[np.ndarray] = None
 
     def parameters(self) -> List[Tuple[np.ndarray, np.ndarray]]:
         return self.fc1.parameters() + self.fc2.parameters()
@@ -179,7 +196,8 @@ class FeedForward:
         return self.fc2.forward(gelu_forward(self._h1))
 
     def backward(self, dout: np.ndarray) -> np.ndarray:
-        assert self._h1 is not None
+        if self._h1 is None:
+            raise RuntimeError("FeedForward.backward() called before forward()")
         dh2 = self.fc2.backward(dout)
         dh1 = gelu_backward(dh2, self._h1)
         return self.fc1.backward(dh1)

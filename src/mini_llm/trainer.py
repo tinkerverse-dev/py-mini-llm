@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 
@@ -23,6 +23,10 @@ class AdamW:
         eps: float = 1e-8,
         weight_decay: float = 0.01,
     ) -> None:
+        if lr <= 0.0 or eps <= 0.0 or weight_decay < 0.0:
+            raise ValueError("AdamW requires lr > 0, eps > 0, and weight_decay >= 0")
+        if not (0.0 <= beta1 < 1.0 and 0.0 <= beta2 < 1.0):
+            raise ValueError("AdamW requires 0 <= beta1, beta2 < 1")
         self.params = params
         self.lr = lr
         self.beta1 = beta1
@@ -34,6 +38,8 @@ class AdamW:
         self.v = [np.zeros_like(p) for p, _ in params]
 
     def clip_grad_norm(self, max_norm: float = 1.0) -> float:
+        if max_norm < 0.0:
+            raise ValueError("max_norm must be non-negative")
         total_sq = sum(float(np.sum(g * g)) for _, g in self.params)
         norm = math.sqrt(total_sq)
         if norm > max_norm > 0.0:
@@ -62,14 +68,20 @@ def train_on_text(
     text: str,
     epochs: int = 30,
     lr: float = 1e-2,
-    seq_len: int | None = None,
+    seq_len: Optional[int] = None,
 ) -> List[float]:
     """Train model on text chunks using analytical backprop + AdamW; return epoch mean losses."""
+    if epochs < 1:
+        raise ValueError("epochs must be >= 1")
+    if lr <= 0.0:
+        raise ValueError("lr must be > 0")
+    if seq_len is not None and seq_len < 1:
+        raise ValueError("seq_len must be >= 1")
     token_ids = tokenizer.encode(text)
     if len(token_ids) < 2:
         raise ValueError("Training corpus must contain at least 2 tokens")
 
-    chunk_len = min(seq_len or model.max_seq_len, len(token_ids) - 1)
+    chunk_len = min(seq_len or model.max_seq_len, model.max_seq_len, len(token_ids) - 1)
     optimizer = AdamW(model.parameters(), lr=lr)
     history: List[float] = []
 

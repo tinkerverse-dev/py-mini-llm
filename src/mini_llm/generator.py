@@ -21,11 +21,23 @@ def generate(
     top_p: Optional[float] = 0.9,
     repetition_penalty: float = 1.0,
     do_sample: bool = True,
-    seed: int | None = None,
+    seed: Optional[int] = None,
     return_full_text: bool = True,
 ) -> str:
+    if max_new_tokens < 0:
+        raise ValueError("max_new_tokens must be >= 0")
+    if temperature < 0.0:
+        raise ValueError("temperature must be >= 0")
+    if repetition_penalty <= 0.0:
+        raise ValueError("repetition_penalty must be > 0")
+    if top_k is not None and top_k < 1:
+        raise ValueError("top_k must be >= 1 or None")
+    if top_p is not None and not (0.0 < top_p <= 1.0):
+        raise ValueError("top_p must be in (0, 1] or None")
+
     rng = np.random.default_rng(seed)
-    tokens = tokenizer.encode(prompt) or [0]
+    encoded = tokenizer.encode(prompt)
+    tokens = list(encoded) if encoded else [0]
     prompt_len = len(tokens)
 
     for _ in range(max_new_tokens):
@@ -45,12 +57,14 @@ def generate(
             continue
 
         scaled = logits / max(1e-4, temperature)
-        if top_k is not None and 0 < top_k < len(scaled):
-            cutoff = np.partition(scaled, -top_k)[-top_k]
-            scaled = np.where(scaled >= cutoff, scaled, -1e9)
+        if top_k is not None and top_k < len(scaled):
+            top_indices = np.argpartition(scaled, -top_k)[-top_k:]
+            masked = np.full_like(scaled, -np.inf)
+            masked[top_indices] = scaled[top_indices]
+            scaled = masked
 
         probs = softmax(scaled)
-        if top_p is not None and 0.0 < top_p < 1.0:
+        if top_p is not None and top_p < 1.0:
             order = np.argsort(-probs)
             sorted_probs = probs[order]
             cum = np.cumsum(sorted_probs)
@@ -59,6 +73,8 @@ def generate(
             filtered = np.zeros_like(probs)
             filtered[order[keep]] = probs[order[keep]]
             probs = filtered / np.sum(filtered)
+        else:
+            probs = probs / np.sum(probs)
 
         next_id = int(rng.choice(len(probs), p=probs))
         tokens.append(next_id)

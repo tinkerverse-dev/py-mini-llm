@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Any, Dict, List, Tuple
+import os
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
 from .layers import LayerNorm, Linear, TransformerBlock, softmax
+
+CONFIG_KEYS = ("vocab_size", "d_model", "num_heads", "num_layers", "max_seq_len", "d_ff")
 
 
 class MiniLLM:
@@ -24,6 +28,8 @@ class MiniLLM:
         d_ff: int = 64,
         seed: int = 42,
     ) -> None:
+        if vocab_size <= 0 or d_model <= 0 or num_heads <= 0 or num_layers <= 0 or max_seq_len <= 0 or d_ff <= 0:
+            raise ValueError("All MiniLLM architectural dimensions must be positive integers")
         self.vocab_size = vocab_size
         self.d_model = d_model
         self.num_heads = num_heads
@@ -40,7 +46,7 @@ class MiniLLM:
         self.blocks = [TransformerBlock(d_model, num_heads, d_ff, rng) for _ in range(num_layers)]
         self.ln_f = LayerNorm(d_model)
         self.lm_head = Linear(d_model, vocab_size, rng, scale=0.05, bias=False)
-        self._last_ids: np.ndarray | None = None
+        self._last_ids: Optional[np.ndarray] = None
 
     def parameters(self) -> List[Tuple[np.ndarray, np.ndarray]]:
         params: List[Tuple[np.ndarray, np.ndarray]] = [
@@ -60,8 +66,13 @@ class MiniLLM:
     def count_parameters(self) -> int:
         return sum(p.size for p, _ in self.parameters())
 
-    def forward(self, token_ids: List[int] | np.ndarray) -> np.ndarray:
-        ids = np.asarray(token_ids[-self.max_seq_len :], dtype=np.int64)
+    def forward(self, token_ids: Union[Sequence[int], np.ndarray]) -> np.ndarray:
+        raw_ids = np.asarray(token_ids, dtype=np.int64)
+        if raw_ids.ndim != 1 or len(raw_ids) == 0:
+            raise ValueError("token_ids must be a non-empty 1D sequence")
+        ids = raw_ids[-self.max_seq_len :]
+        if np.any((ids < 0) | (ids >= self.vocab_size)):
+            raise ValueError("Input token ID out of vocabulary range")
         self._last_ids = ids
         seq_len = len(ids)
         x = self.token_emb[ids] + self.pos_emb[:seq_len]
@@ -70,13 +81,28 @@ class MiniLLM:
         x = self.ln_f.forward(x)
         return self.lm_head.forward(x)
 
-    def compute_loss_and_grads(self, logits: np.ndarray, target_ids: List[int] | np.ndarray) -> float:
-        """Compute cross-entropy loss and propagate analytical gradients to all parameters."""
-        targets = np.asarray(target_ids[-len(logits) :], dtype=np.int64)
-        if len(targets) != len(logits) or len(logits) == 0:
-            raise ValueError("Logits length must match non-empty targets")
+    def _validate_logits_and_targets(
+        self, logits: np.ndarray, target_ids: Union[Sequence[int], np.ndarray]
+    ) -> np.ndarray:
+        if logits.ndim != 2 or len(logits) == 0 or logits.shape[1] != self.vocab_size:
+            raise ValueError(
+                f"Expected logits shape (seq_len, {self.vocab_size}) with seq_len > 0, got {logits.shape}"
+            )
+        targets = np.asarray(target_ids, dtype=np.int64)
+        if targets.ndim != 1 or len(targets) < len(logits):
+            raise ValueError("Targets must be a 1D sequence at least as long as logits")
+        targets = targets[-len(logits) :]
         if np.any((targets < 0) | (targets >= self.vocab_size)):
             raise ValueError("Target token ID out of vocabulary range")
+        return targets
+
+    def compute_loss_and_grads(self, logits: np.ndarray, target_ids: Union[Sequence[int], np.ndarray]) -> float:
+        """Compute cross-entropy loss and propagate analytical gradients to all parameters."""
+        if self._last_ids is None:
+            raise RuntimeError("compute_loss_and_grads() called before forward()")
+        targets = self._validate_logits_and_targets(logits, target_ids)
+        if len(logits) != len(self._last_ids):
+            raise ValueError("Logits length must match the most recent forward() sequence length")
 
         shifted = logits - np.max(logits, axis=-1, keepdims=True)
         log_sum_exp = np.log(np.sum(np.exp(shifted), axis=-1))
@@ -92,19 +118,18 @@ class MiniLLM:
         for blk in reversed(self.blocks):
             dx = blk.backward(dx)
 
-        assert self._last_ids is not None
         seq_len = len(self._last_ids)
         self.d_pos_emb[:seq_len] += dx
         np.add.at(self.d_token_emb, self._last_ids, dx)
         return loss
 
-    def compute_loss(self, logits: np.ndarray, target_ids: List[int]) -> float:
-        targets = np.asarray(target_ids[-len(logits) :], dtype=np.int64)
+    def compute_loss(self, logits: np.ndarray, target_ids: Union[Sequence[int], np.ndarray]) -> float:
+        targets = self._validate_logits_and_targets(logits, target_ids)
         shifted = logits - np.max(logits, axis=-1, keepdims=True)
         lse = np.log(np.sum(np.exp(shifted), axis=-1))
         return float(np.mean(-(shifted[np.arange(len(targets)), targets] - lse)))
 
-    def compute_perplexity(self, logits: np.ndarray, target_ids: List[int]) -> float:
+    def compute_perplexity(self, logits: np.ndarray, target_ids: Union[Sequence[int], np.ndarray]) -> float:
         return math.exp(self.compute_loss(logits, target_ids))
 
     def state_dict(self) -> Dict[str, Any]:
@@ -121,25 +146,52 @@ class MiniLLM:
         }
 
     def load_state_dict(self, state: Dict[str, Any]) -> None:
+        if not isinstance(state, dict) or "weights" not in state or not isinstance(state["weights"], list):
+            raise ValueError("Invalid checkpoint state dictionary: missing 'weights' list")
         arrays = state["weights"]
         params = self.parameters()
         if len(arrays) != len(params):
             raise ValueError("Checkpoint weight tensor count mismatch")
+
+        # Validate every tensor before mutating weights so failed loads are atomic.
+        validated: List[np.ndarray] = []
         for (p, _), data in zip(params, arrays):
             arr = np.asarray(data, dtype=np.float64)
             if arr.shape != p.shape:
                 raise ValueError(f"Shape mismatch: expected {p.shape}, got {arr.shape}")
+            if not np.all(np.isfinite(arr)):
+                raise ValueError("Checkpoint contains non-finite (NaN or Inf) weights")
+            validated.append(arr)
+
+        for (p, _), arr in zip(params, validated):
             p[...] = arr
 
     def save_checkpoint(self, filepath: str) -> None:
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(self.state_dict(), f)
+        dest = Path(filepath)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.parent / f".{dest.name}.{os.getpid()}.tmp"
+        try:
+            with tmp.open("w", encoding="utf-8", newline="\n") as f:
+                json.dump(self.state_dict(), f, allow_nan=False)
+            tmp.replace(dest)
+        except Exception:
+            if tmp.exists():
+                tmp.unlink()
+            raise
 
     @classmethod
     def load_checkpoint(cls, filepath: str) -> "MiniLLM":
-        with open(filepath, "r", encoding="utf-8") as f:
-            state = json.load(f)
+        try:
+            with open(filepath, "r", encoding="utf-8") as f:
+                state = json.load(f)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Corrupt JSON checkpoint: {exc}") from exc
+        if not isinstance(state, dict) or not isinstance(state.get("config"), dict):
+            raise ValueError("Invalid checkpoint format: missing 'config' object")
         cfg = state["config"]
-        model = cls(**cfg)
+        missing = [k for k in CONFIG_KEYS if k not in cfg]
+        if missing:
+            raise ValueError(f"Checkpoint config missing required keys: {missing}")
+        model = cls(**{k: int(cfg[k]) for k in CONFIG_KEYS})
         model.load_state_dict(state)
         return model
