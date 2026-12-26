@@ -1,5 +1,8 @@
 # py-mini-llm
 
+[![CI](https://github.com/tinkerverse-dev/py-mini-llm/actions/workflows/ci.yml/badge.svg)](https://github.com/tinkerverse-dev/py-mini-llm/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A compact decoder-only GPT-style Transformer implemented in Python 3.11 and NumPy, featuring exact analytical backpropagation, AdamW optimization, global L2 gradient clipping, safe JSON checkpointing, and autoregressive sampling.
 
 Every projection, multi-head causal self-attention block, LayerNorm, and GELU feed-forward layer caches forward activations and computes analytical gradients end to end. The test suite verifies both per-layer and full-model analytical gradients against central finite differences.
